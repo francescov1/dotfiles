@@ -92,9 +92,16 @@
         test "$(uname)" != Darwin || {
         defaults write NSGlobalDomain KeyRepeat -int 2 &&
         defaults write NSGlobalDomain InitialKeyRepeat -int 10 &&
-        defaults write NSGlobalDomain com.apple.trackpad.scaling -float 1.5 &&
+        defaults write NSGlobalDomain com.apple.trackpad.scaling -float 2.5 &&
+        defaults write NSGlobalDomain AppleInterfaceStyleSwitchesAutomatically -bool true &&
+        defaults write NSGlobalDomain AppleMiniaturizeOnDoubleClick -bool false &&
         defaults write com.apple.dock autohide -bool true &&
-        defaults write com.apple.dock tilesize -int 54 &&
+        defaults write com.apple.dock tilesize -int 33 &&
+        defaults write com.apple.WindowManager EnableStandardClickToShowDesktop -bool false &&
+        defaults write com.apple.WindowManager EnableTilingByEdgeDrag -bool false &&
+        defaults write com.apple.WindowManager EnableTilingOptionAccelerator -bool false &&
+        defaults write com.apple.WindowManager EnableTopTilingByEdgeDrag -bool false &&
+        defaults write com.apple.WindowManager HideDesktop -bool true &&
         defaults write com.apple.finder FXPreferredViewStyle -string clmv &&
         killall Dock Finder; }
     # Rectangle imports this file on launch and then renames it, so it is copied rather than linked.
