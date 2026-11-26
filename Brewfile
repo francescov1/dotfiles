@@ -47,6 +47,7 @@ if OS.mac?
   cask "linear-linear"
   cask "logi-options+"
   cask "lulu"
+  cask "protonvpn"
   cask "ngrok"
   cask "notion"
   cask "notion-calendar"
