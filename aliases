@@ -43,6 +43,8 @@ alias size='du -chd 1 | sort -h'
 # get current ip address
 alias ip='curl -s http://ipecho.net/plain'
 
+alias youtube-dl='yt-dlp'
+
 # copy lorem ipsum to clipboard
 alias lorem='echo \
   "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor 
