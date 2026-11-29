@@ -92,7 +92,7 @@
         test "$(uname)" != Darwin || {
         defaults write NSGlobalDomain KeyRepeat -int 2 &&
         defaults write NSGlobalDomain InitialKeyRepeat -int 10 &&
-        defaults write NSGlobalDomain com.apple.trackpad.scaling -float 2.5 &&
+        defaults write NSGlobalDomain com.apple.trackpad.scaling -float 0.875 &&
         defaults write NSGlobalDomain AppleInterfaceStyleSwitchesAutomatically -bool true &&
         defaults write NSGlobalDomain AppleMiniaturizeOnDoubleClick -bool false &&
         defaults write com.apple.dock autohide -bool true &&
