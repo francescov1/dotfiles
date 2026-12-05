@@ -35,6 +35,7 @@ if OS.mac?
   brew "docker"
   brew "docker-compose"
 
+  cask "antigravity-cli"
   cask "brave-browser"
   cask "chatgpt"
   cask "claude"

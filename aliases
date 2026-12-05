@@ -181,5 +181,6 @@ function rp {
 # Claude perms
 alias claude='claude --dangerously-skip-permissions'
 alias cc='claude --dangerously-skip-permissions'
+alias agy='agy --dangerously-skip-permissions'
 
 alias oc='opencode'
