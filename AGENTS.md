@@ -77,3 +77,11 @@ await trainingJobStore.updateTrainingJobStatus(...);
 ## Database
 
 - Always consider whether new queries or data models need indexes. Add them when needed and call them out.
+
+## Cross-model delegation (`xagent`)
+
+- When asked for a second opinion, adversarial review, or cross-model delegation, use the `xagent` MCP tools (`delegate_run`, `delegate_fanout`, `delegate_resume`) or the `xagent` CLI.
+- Never delegate back into your own model family when seeking an alternative perspective.
+- Match tier to task complexity (`simple` for scoped retrieval, `balanced` for reviews/coding, `flagship` for deep architectural or security audits).
+- Keep reasoning effort capped at `high` (never `xhigh`, `max`, or `ultra`).
+- Use `mode: "read"` by default; use `mode: "write"` with `worktree: true` for isolated edits and verify `git_diff_stat` plus tests before merging.
