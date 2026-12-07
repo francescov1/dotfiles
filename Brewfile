@@ -29,6 +29,8 @@ brew "helmfile"
 brew "k9s"
 brew "hashicorp/tap/terraform", trusted: true
 
+cask "codex"
+
 if OS.mac?
   brew "terminal-notifier"
   brew "colima"
@@ -40,7 +42,6 @@ if OS.mac?
   cask "chatgpt"
   cask "claude"
   cask "claude-code"
-  cask "codex"
   cask "contexts"
   cask "cursor"
   cask "discord"
