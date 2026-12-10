@@ -8,6 +8,9 @@
 - link:
     ~/.gitconfig: gitconfig
     ~/.tmux.conf: tmux.conf
+    ~/.config/rex:
+      path: rex
+      force: true
     ~/.vimrc: vimrc
     ~/.zprofile: zprofile
     ~/.zshenv: zshenv
