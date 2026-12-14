@@ -44,6 +44,9 @@
     ~/.claude/notify-classifier-prompt.txt: claude-notify-classifier-prompt.txt
     ~/.codex/AGENTS.md: AGENTS.md
     ~/.config/opencode/AGENTS.md: AGENTS.md
+    ~/.gemini/config/AGENTS.md: AGENTS.md
+    ~/.gemini/config/config.json: gemini-config.json
+    ~/.gemini/config/mcp_config.json: gemini-mcp-config.json
     ~/.config/slate/slate.json:
       if: '[ `uname` = Darwin ]'
       path: slate.json

@@ -169,7 +169,7 @@ export PATH="$PATH:/Users/francesco/.nsccli/bin"
 #source <(openclaw completion --shell zsh)
 
 
-# asdf version manager
-[ -f "$HOMEBREW_PREFIX/opt/asdf/libexec/asdf.sh" ] && . "$HOMEBREW_PREFIX/opt/asdf/libexec/asdf.sh" || export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"
-
-
+# asdf version manager, last on PATH: it only supplies tools nothing else
+# installs (erlang/elixir/rebar). Node comes from nvm; a repo .tool-versions
+# pin must never shadow it. Drops any copy inherited from a parent env (tmux).
+path=(${path:#${ASDF_DATA_DIR:-$HOME/.asdf}/shims} ${ASDF_DATA_DIR:-$HOME/.asdf}/shims)

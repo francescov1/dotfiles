@@ -178,9 +178,14 @@ function rp {
 }
 
 
-# Claude perms
-alias claude='claude --dangerously-skip-permissions'
-alias cc='claude --dangerously-skip-permissions'
+# Claude perms. Prefer the native build: an npm-installed claude is an asdf
+# shim that breaks whenever a repo's .tool-versions pins another Node.
+if [ -x "$HOME/.local/bin/claude" ]; then
+  alias claude="$HOME/.local/bin/claude --dangerously-skip-permissions"
+else
+  alias claude='claude --dangerously-skip-permissions'
+fi
+alias cc=claude
 alias agy='agy --dangerously-skip-permissions'
 
 alias oc='opencode'
