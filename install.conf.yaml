@@ -44,6 +44,14 @@
       if: '[ `uname` = Darwin ]'
       path: com.francesco.dot-sync.plist
     ~/.local/bin/dot-sync: bin/dot-sync
+    ~/.config/k9s/config.yaml: k9s/config.yaml
+    ~/.config/k9s/views.yaml: k9s/views.yaml
+    "~/Library/Application Support/k9s/config.yaml":
+      if: '[ `uname` = Darwin ]'
+      path: k9s/config.yaml
+    "~/Library/Application Support/k9s/views.yaml":
+      if: '[ `uname` = Darwin ]'
+      path: k9s/views.yaml
     ~/.claude/notify-classifier-prompt.txt: claude-notify-classifier-prompt.txt
     ~/.gemini/config/config.json: gemini-config.json
     ~/.config/slate/slate.json:

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -199,7 +200,16 @@ def sync_links(overlays: list[Path], quiet: bool) -> int:
         (HOME / ".codex" / "AGENTS.md", MERGED_AGENTS_PATH),
         (HOME / ".config" / "opencode" / "AGENTS.md", MERGED_AGENTS_PATH),
         (HOME / ".gemini" / "config" / "config.json", DOTFILES_DIR / "gemini-config.json"),
+        (HOME / ".config" / "k9s" / "config.yaml", DOTFILES_DIR / "k9s" / "config.yaml"),
+        (HOME / ".config" / "k9s" / "views.yaml", DOTFILES_DIR / "k9s" / "views.yaml"),
     ]
+    if platform.system() == "Darwin":
+        targets.extend(
+            [
+                (HOME / "Library" / "Application Support" / "k9s" / "config.yaml", DOTFILES_DIR / "k9s" / "config.yaml"),
+                (HOME / "Library" / "Application Support" / "k9s" / "views.yaml", DOTFILES_DIR / "k9s" / "views.yaml"),
+            ]
+        )
     for link_path, target in targets:
         if target.exists() and ensure_symlink(link_path, target, quiet):
             changed += 1
@@ -211,12 +221,103 @@ def sync_links(overlays: list[Path], quiet: bool) -> int:
                 if item.is_file() and os.access(item, os.X_OK):
                     if ensure_symlink(HOME / ".local" / "bin" / item.name, item, quiet):
                         changed += 1
-        ov_hooks = ov / "gemini-hooks.json"
-        if ov_hooks.is_file():
-            if ensure_symlink(HOME / ".gemini" / "config" / "hooks.json", ov_hooks, quiet):
-                changed += 1
 
     return changed
+
+
+def merge_overlay_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
+    """Merge any overlay gemini-hooks.json entries into ~/.gemini/config/hooks.json
+    without clobbering hooks managed by tools like agent-guard."""
+    overlay_docs: list[dict] = []
+    for ov in overlays:
+        ov_hooks = ov / "gemini-hooks.json"
+        if ov_hooks.is_file():
+            try:
+                data = json.loads(ov_hooks.read_text())
+                if isinstance(data, dict):
+                    overlay_docs.append(data)
+            except json.JSONDecodeError:
+                continue
+    if not overlay_docs:
+        return False
+
+    dst = HOME / ".gemini" / "config" / "hooks.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    current: dict = {}
+    was_symlink = dst.is_symlink()
+    if dst.exists():
+        try:
+            loaded = json.loads(dst.read_text())
+            if isinstance(loaded, dict):
+                current = loaded
+        except (OSError, json.JSONDecodeError):
+            current = {}
+
+    merged = dict(current)
+    for doc in overlay_docs:
+        merged.update(doc)
+
+    if not was_symlink and dst.is_file() and merged == current:
+        return False
+
+    new_bytes = (json.dumps(merged, indent=2) + "\n").encode("utf-8")
+    if was_symlink:
+        dst.unlink()
+    dst.write_bytes(new_bytes)
+    if not quiet:
+        print(f"merged overlay hooks into {dst}")
+    return True
+
+
+def sync_agent_guard(quiet: bool, force_hooks: bool = False) -> bool:
+    guard_dir = DOTFILES_DIR / "guardrails"
+    bin_path = HOME / ".local" / "bin" / "agent-guard"
+    if not (guard_dir / "go.mod").is_file():
+        return False
+
+    hasher = hashlib.sha256()
+    for p in sorted(guard_dir.glob("*")):
+        if p.is_file() and (p.suffix == ".go" or p.name in ("go.mod", "go.sum")) and not p.name.endswith("_test.go"):
+            hasher.update(p.name.encode())
+            hasher.update(p.read_bytes())
+    src_hash = hasher.hexdigest()
+    build_stamp = CACHE_DIR / "agent-guard.sha256"
+
+    rebuilt = False
+    if not bin_path.is_file() or not build_stamp.is_file() or build_stamp.read_text().strip() != src_hash:
+        go_bin = shutil.which("go")
+        if not go_bin:
+            return False
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_bin = bin_path.with_name(".agent-guard.tmp")
+        env = os.environ.copy()
+        env["CGO_ENABLED"] = "0"
+        res = subprocess.run(
+            [go_bin, "build", "-ldflags=-s -w", "-o", str(tmp_bin), "."],
+            cwd=str(guard_dir),
+            env=env,
+            capture_output=quiet,
+            check=False,
+        )
+        if res.returncode != 0:
+            tmp_bin.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_bin, bin_path)
+        build_stamp.write_text(src_hash + "\n")
+        rebuilt = True
+        if not quiet:
+            print(f"built {bin_path}")
+
+    hooks_stamp = CACHE_DIR / "agent-guard-hooks.sha256"
+    if rebuilt or force_hooks or not hooks_stamp.is_file():
+        res = subprocess.run(
+            [str(bin_path), "install-hooks", "--home", str(HOME), "--bin", str(bin_path)],
+            capture_output=quiet,
+            check=False,
+        )
+        if res.returncode == 0:
+            hooks_stamp.write_text(src_hash + "\n")
+    return rebuilt
 
 
 def sync_packages(quiet: bool) -> None:
@@ -284,7 +385,9 @@ def main() -> int:
 
         merge_agents_md(overlays, args.quiet)
         sync_links(overlays, args.quiet)
-        sync_claude_settings_linux(args.quiet)
+        claude_updated = sync_claude_settings_linux(args.quiet)
+        hooks_updated = merge_overlay_gemini_hooks(overlays, args.quiet)
+        sync_agent_guard(args.quiet, force_hooks=(claude_updated or hooks_updated))
 
         if args.packages:
             sync_packages(args.quiet)
