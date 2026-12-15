@@ -8,7 +8,8 @@ Tier 1 (default, <1s):
   - Atomic merge of personal + overlay AGENTS.md into ~/.local/share/agents/AGENTS.md
     (chmod 0444 read-only) and idempotent symlinks for Claude, AGY, Codex, OpenCode
   - Idempotent symlinks for overlay bin/* and gemini-hooks.json (when present)
-  - Syncs claude-settings.json on Linux only when its SHA-256 changes (re-applying moshi-hook)
+  - Syncs claude-settings.json as a copy (never symlink) when its SHA-256 changes so
+    machine-specific hooks (agent-guard, rex-resume) never dirty the dotfiles repo
 
 Tier 2 (--packages):
   - Hash-gated Brewfile check (skips instantly when Brewfile SHA-256 is unchanged;
@@ -163,9 +164,10 @@ def merge_agents_md(overlays: list[Path], quiet: bool) -> bool:
     return True
 
 
-def sync_claude_settings_linux(quiet: bool) -> bool:
-    if platform.system() != "Linux":
-        return False
+def sync_claude_settings(quiet: bool) -> bool:
+    """Copy claude-settings.json -> ~/.claude/settings.json on all OSes (replacing any
+    symlink) whenever the source SHA-256 changes, so machine-specific hooks installed by
+    agent-guard and rex-resume never dirty the dotfiles repo."""
     src = DOTFILES_DIR / "claude-settings.json"
     dst = HOME / ".claude" / "settings.json"
     stamp = CACHE_DIR / "claude-settings.sha256"
@@ -173,17 +175,18 @@ def sync_claude_settings_linux(quiet: bool) -> bool:
         return False
 
     src_hash = sha256_file(src)
-    if dst.is_file() and stamp.is_file() and stamp.read_text().strip() == src_hash:
+    if (
+        not dst.is_symlink()
+        and dst.is_file()
+        and stamp.is_file()
+        and stamp.read_text().strip() == src_hash
+    ):
         return False
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_symlink():
         dst.unlink()
     shutil.copy2(src, dst)
-
-    moshi = HOME / ".local" / "bin" / "moshi-hook"
-    if moshi.is_file() and os.access(moshi, os.X_OK):
-        subprocess.run([str(moshi), "install", "--target", "claude"], check=False, capture_output=quiet)
 
     stamp.write_text(src_hash + "\n")
     if not quiet:
@@ -438,7 +441,7 @@ def main() -> int:
 
         merge_agents_md(overlays, args.quiet)
         sync_links(overlays, args.quiet)
-        claude_updated = sync_claude_settings_linux(args.quiet)
+        claude_updated = sync_claude_settings(args.quiet)
         hooks_updated = merge_gemini_hooks(overlays, args.quiet)
         sync_agent_guard(args.quiet, force_hooks=(claude_updated or hooks_updated))
         sync_rex_resume(args.quiet, force_install=claude_updated)

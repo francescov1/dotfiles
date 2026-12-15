@@ -20,20 +20,6 @@
       path: karabiner.json
       force: true
     ~/.aliases: aliases
-    # Linux gets a copy instead (see the Moshi step). moshi-hook only accepts
-    # hooks whose command is exactly its own quoted absolute path
-    # ('/home/francesco/.local/bin/moshi-hook' claude-hook); $HOME, ~, bare
-    # names, or guards around it are reported as out of date. That path does
-    # not exist on macOS, so committing it would break every hook there.
-    ~/.claude/settings.json:
-      if: '[ `uname` = Darwin ]'
-      path: claude-settings.json
-    # systemd units don't read shell rc files and moshi's unit pins a minimal PATH,
-    # where /usr/bin/tmux (Ubuntu's 3.4) can't talk to the Homebrew 3.8 server.
-    # Fixed per-user here; /usr/bin/tmux is shared with the other users on the box.
-    ~/.config/systemd/user/moshi-hook.service.d/path.conf:
-      if: '[ `uname` = Linux ]'
-      path: moshi-hook-path.conf
     ~/.config/systemd/user/dot-sync.service:
       if: '[ `uname` = Linux ]'
       path: dot-sync.service
@@ -127,12 +113,14 @@
       stdout: true
 
 - shell:
-    # Edits made to ~/.claude/settings.json on Linux are overwritten here; make them in claude-settings.json.
-    # The daemon only reads pairing at startup, so it restarts after every install.
-    - description: Installing Moshi hooks (Linux)
-      command: test "$(uname)" != Linux || { { [ -x ~/.local/bin/moshi-hook ] || curl -fsSL https://getmoshi.app/install.sh | MOSHI_HOOK_SKIP_FIRST_RUN=1 sh; } && cp --remove-destination claude-settings.json ~/.claude/settings.json && ~/.local/bin/moshi-hook install --target claude && systemctl --user daemon-reload && systemctl --user restart moshi-hook && { ~/.local/bin/moshi-hook status | grep -qE 'status:[[:space:]]+paired' || echo 'Moshi not paired. Run moshi-hook pair --token <token from Moshi app> && moshi-hook service restart'; }; }
+    # No Linux Homebrew formula; the script adds Rex's apt/dnf repo so updates come with system updates.
+    # `rex server install` enables rex.socket and lingering; enabling rex.service too starts the server at boot
+    # and restarts it on failure, while the socket brings it back after a clean `rex server stop`.
+    - description: Installing Rex server (Linux)
+      command: test "$(uname)" != Linux || { { command -v rex >/dev/null || curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh; } && rex server install && systemctl --user enable --now rex.service; }
       stderr: true
       stdout: true
+      stdin: true
     - description: Installing subhop
       command: command -v subhop >/dev/null || [ -x ~/.local/bin/subhop ] || curl -fsSL https://raw.githubusercontent.com/atbe/subhop/main/install.sh | sh
       stderr: true

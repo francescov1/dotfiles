@@ -59,6 +59,7 @@ if OS.mac?
   cask "notion-calendar"
   cask "raycast"
   cask "rectangle"
+  cask "rex-app"
   cask "slack"
   cask "superhuman"
   cask "tailscale-app"
