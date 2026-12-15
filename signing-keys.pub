@@ -1,0 +1,5 @@
+# Public SSH signing keys (no private material).
+# Used by dot-sync for Trust-On-First-Use seeding of ~/.config/dot-sync/allowed_signers
+# and automatic repo-local 1Password SSH commit signing on dotfiles repos only.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINoVfVBPzTlbBFj+xNB9MSGB2SgmtKG98MebdU0Mw/Cw personal
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILCrWOlx34NIIPY26J+C5c19gUa0a7jJE7997VAKvUA5 work

@@ -50,8 +50,10 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config"))) / "d
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", str(HOME / ".cache"))) / "dot-sync"
 OVERLAYS_FILE = CONFIG_DIR / "overlays"
 ALLOWED_SIGNERS_FILE = CONFIG_DIR / "allowed_signers"
+SIGNING_KEYS_FILE = DOTFILES_DIR / "signing-keys.pub"
 MERGED_AGENTS_PATH = Path(os.environ.get("XDG_DATA_HOME", str(HOME / ".local" / "share"))) / "agents" / "AGENTS.md"
 ONEPASSWORD_SSH_SIGN = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
+ONEPASSWORD_AGENT_SOCK = HOME / "Library" / "Group Containers" / "2BUA8C4S2C.com.1password" / "t" / "agent.sock"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -217,34 +219,6 @@ def git_sync_repo(
         return "timeout", False
 
 
-def _collect_user_emails(repos: list[Path]) -> list[str]:
-    emails: list[str] = []
-    seen: set[str] = set()
-    for repo in repos:
-        res = subprocess.run(
-            ["git", "-C", str(repo), "config", "--get", "user.email"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        em = res.stdout.strip()
-        if em and em not in seen:
-            seen.add(em)
-            emails.append(em)
-    for flag in ("--global",):
-        res = subprocess.run(
-            ["git", "config", flag, "--get", "user.email"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        em = res.stdout.strip()
-        if em and em not in seen:
-            seen.add(em)
-            emails.append(em)
-    return emails or ["*"]
-
-
 def _normalize_pubkey(raw: str) -> str:
     text = raw.strip()
     if os.path.isfile(os.path.expanduser(text)):
@@ -257,23 +231,160 @@ def _normalize_pubkey(raw: str) -> str:
     return " ".join(parts[:2])
 
 
-def write_allowed_signer(pubkey: str, emails: list[str], replace: bool) -> None:
+def write_allowed_signer(
+    pubkey: str,
+    replace: bool,
+    signers_file: Path = ALLOWED_SIGNERS_FILE,
+) -> None:
     key = _normalize_pubkey(pubkey)
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    signers_file.parent.mkdir(parents=True, exist_ok=True)
     existing: list[str] = []
-    if not replace and ALLOWED_SIGNERS_FILE.is_file():
-        existing = [ln.rstrip("\n") for ln in ALLOWED_SIGNERS_FILE.read_text().splitlines() if ln.strip()]
+    if not replace and signers_file.is_file():
+        existing = [ln.rstrip("\n") for ln in signers_file.read_text().splitlines() if ln.strip()]
 
-    principal = ",".join(emails)
-    entry = f'{principal} namespaces="git" {key}'
+    entry = f'* namespaces="git" {key}'
     if entry not in existing:
         existing.append(entry)
 
-    ALLOWED_SIGNERS_FILE.write_text("\n".join(existing) + "\n")
-    os.chmod(ALLOWED_SIGNERS_FILE, 0o600)
+    signers_file.write_text("\n".join(existing) + "\n")
+    os.chmod(signers_file, 0o600)
 
 
-def configure_repo_signing(repo: Path, pubkey: str) -> None:
+def load_signing_keys(keys_file: Path = SIGNING_KEYS_FILE) -> list[tuple[str, str]]:
+    """Return [(label, 'ssh-ed25519 AAAA...'), ...] from signing-keys.pub."""
+    if not keys_file.is_file():
+        return []
+    out: list[tuple[str, str]] = []
+    for raw in keys_file.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].startswith(("ssh-", "sk-ssh-", "ecdsa-sha2-")):
+            continue
+        key = " ".join(parts[:2])
+        label = parts[2].lower() if len(parts) >= 3 else ""
+        out.append((label, key))
+    return out
+
+
+def agent_pubkeys() -> set[str]:
+    """Query public keys loaded in 1Password's SSH agent (macOS) or current SSH_AUTH_SOCK."""
+    found: set[str] = set()
+    sock_candidates: list[str | None] = []
+    if platform.system() == "Darwin" and ONEPASSWORD_AGENT_SOCK.exists():
+        sock_candidates.append(str(ONEPASSWORD_AGENT_SOCK))
+    sock_candidates.append(None)  # current environment SSH_AUTH_SOCK
+
+    for sock in sock_candidates:
+        env = os.environ.copy()
+        if sock is not None:
+            env["SSH_AUTH_SOCK"] = sock
+        try:
+            res = subprocess.run(
+                ["ssh-add", "-L"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if res.returncode != 0:
+            continue
+        for ln in res.stdout.splitlines():
+            parts = ln.strip().split()
+            if len(parts) >= 2 and parts[0].startswith(("ssh-", "sk-ssh-", "ecdsa-sha2-")):
+                found.add(" ".join(parts[:2]))
+    return found
+
+
+def pick_signing_key(
+    keys: list[tuple[str, str]],
+    has_overlays: bool,
+    loaded_agent_keys: set[str],
+    has_1password_signer: bool,
+) -> tuple[str, str] | None:
+    """Choose the best key for repo-local signing on this machine."""
+    if not keys:
+        return None
+    preferred_order = ("work", "personal") if has_overlays else ("personal", "work")
+
+    def ordered(items: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        rank = {lbl: idx for idx, lbl in enumerate(preferred_order)}
+        return sorted(items, key=lambda pair: rank.get(pair[0], len(preferred_order)))
+
+    matched = [pair for pair in keys if pair[1] in loaded_agent_keys]
+    if matched:
+        return ordered(matched)[0]
+
+    # On macOS with 1Password installed, op-ssh-sign resolves the key by public key and
+    # prompts Touch ID on commit even if the SSH agent was locked during install.
+    if has_1password_signer:
+        return ordered(keys)[0]
+    return None
+
+
+def _repo_has_signing_configured(repo: Path) -> bool:
+    if not (repo / ".git").exists():
+        return True
+    res = subprocess.run(
+        ["git", "-C", str(repo), "config", "--local", "--get", "user.signingkey"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def auto_setup_signing(
+    overlays: list[Path],
+    quiet: bool,
+    keys_file: Path = SIGNING_KEYS_FILE,
+    signers_file: Path = ALLOWED_SIGNERS_FILE,
+    loaded_agent_keys: set[str] | None = None,
+    has_1password_signer: bool | None = None,
+) -> None:
+    """Trust-On-First-Use seeding of allowed_signers + automatic repo-local signing setup.
+    Never overwrites an existing local allowed_signers file."""
+    keys = load_signing_keys(keys_file)
+    if not keys:
+        return
+
+    if not has_allowed_signers(signers_file):
+        for idx, (_, key) in enumerate(keys):
+            write_allowed_signer(key, replace=(idx == 0), signers_file=signers_file)
+        if not quiet:
+            print(f"seeded {signers_file} with {len(keys)} trusted key(s)")
+
+    repos = [DOTFILES_DIR, *overlays]
+    unconfigured = [r for r in repos if not _repo_has_signing_configured(r)]
+    if not unconfigured:
+        return
+
+    agent_keys = agent_pubkeys() if loaded_agent_keys is None else loaded_agent_keys
+    has_op = (
+        (platform.system() == "Darwin" and Path(ONEPASSWORD_SSH_SIGN).is_file())
+        if has_1password_signer is None
+        else has_1password_signer
+    )
+    chosen = pick_signing_key(keys, bool(overlays), agent_keys, has_op)
+    if not chosen:
+        return
+    label, key = chosen
+    for repo in unconfigured:
+        configure_repo_signing(repo, key, signers_file=signers_file)
+        if not quiet:
+            tag = f" ({label})" if label else ""
+            print(f"configured repo-local SSH signing in {repo.name}{tag}")
+
+
+def configure_repo_signing(
+    repo: Path,
+    pubkey: str,
+    signers_file: Path = ALLOWED_SIGNERS_FILE,
+) -> None:
     """Configure SSH commit signing strictly in `repo/.git/config` (never global)."""
     if not (repo / ".git").exists():
         return
@@ -282,7 +393,7 @@ def configure_repo_signing(repo: Path, pubkey: str) -> None:
         ("gpg.format", "ssh"),
         ("commit.gpgsign", "true"),
         ("user.signingkey", key),
-        ("gpg.ssh.allowedSignersFile", str(ALLOWED_SIGNERS_FILE)),
+        ("gpg.ssh.allowedSignersFile", str(signers_file)),
     ]
     for k, v in settings:
         subprocess.run(["git", "-C", str(repo), "config", "--local", k, v], check=True)
@@ -304,8 +415,7 @@ def run_setup_signing(pubkey: str, add_only: bool) -> int:
     overlays = load_overlays()
     repos = [DOTFILES_DIR, *overlays]
     try:
-        emails = _collect_user_emails(repos)
-        write_allowed_signer(pubkey, emails, replace=(not add_only))
+        write_allowed_signer(pubkey, replace=(not add_only))
         if not add_only:
             for repo in repos:
                 configure_repo_signing(repo, pubkey)
@@ -313,7 +423,7 @@ def run_setup_signing(pubkey: str, add_only: bool) -> int:
         print(f"error configuring signing: {exc}", file=sys.stderr)
         return 1
 
-    print(f"trusted signer saved to {ALLOWED_SIGNERS_FILE} (principals: {', '.join(emails)})")
+    print(f"trusted signer saved to {ALLOWED_SIGNERS_FILE}")
     if not add_only:
         for repo in repos:
             print(f"enabled repo-local SSH commit signing in {repo}")
@@ -661,6 +771,7 @@ def main() -> int:
     exit_code = 0
     try:
         overlays = load_overlays()
+        auto_setup_signing(overlays, args.quiet)
         if not args.no_pull:
             _, ok = git_sync_repo(DOTFILES_DIR, args.quiet)
             if not ok:

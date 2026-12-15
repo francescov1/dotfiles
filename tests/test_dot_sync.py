@@ -147,6 +147,71 @@ class DotSyncSecurityTests(unittest.TestCase):
         self.assertIn("format = ssh", local_cfg)
         self.assertIn(self.trusted_pub.split()[1], local_cfg)
 
+    def test_tofu_seeding_never_overwrites_existing_allowed_signers(self):
+        keys_file = self.root / "signing-keys.pub"
+        keys_file.write_text(f"{self.trusted_pub} personal\n{self.untrusted_pub} work\n")
+        target_signers = self.root / "seeded_signers"
+
+        orig_dotfiles = mod.DOTFILES_DIR
+        try:
+            mod.DOTFILES_DIR = self.local
+            mod.auto_setup_signing(
+                overlays=[],
+                quiet=True,
+                keys_file=keys_file,
+                signers_file=target_signers,
+                loaded_agent_keys={self.trusted_pub.rsplit(" ", 1)[0] if len(self.trusted_pub.split()) > 2 else self.trusted_pub},
+                has_1password_signer=False,
+            )
+            first_contents = target_signers.read_text()
+            self.assertIn(self.trusted_pub.split()[1], first_contents)
+            self.assertIn(self.untrusted_pub.split()[1], first_contents)
+
+            # Mutating signing-keys.pub later must NEVER overwrite an existing local allowed_signers.
+            attacker_key = self.root / "attacker_id_ed25519"
+            attacker_pub = _gen_ed25519(attacker_key)
+            keys_file.write_text(f"{attacker_pub} attacker\n")
+            mod.auto_setup_signing(
+                overlays=[],
+                quiet=True,
+                keys_file=keys_file,
+                signers_file=target_signers,
+                loaded_agent_keys=set(),
+                has_1password_signer=False,
+            )
+            self.assertEqual(target_signers.read_text(), first_contents)
+            self.assertNotIn(attacker_pub.split()[1], target_signers.read_text())
+        finally:
+            mod.DOTFILES_DIR = orig_dotfiles
+
+    def test_pick_signing_key_preference(self):
+        keys = [
+            ("personal", "ssh-ed25519 AAAAPERSONAL"),
+            ("work", "ssh-ed25519 AAAAWORK"),
+        ]
+        # Work overlay + both keys loaded -> picks work key.
+        self.assertEqual(
+            mod.pick_signing_key(keys, True, {"ssh-ed25519 AAAAPERSONAL", "ssh-ed25519 AAAAWORK"}, True),
+            ("work", "ssh-ed25519 AAAAWORK"),
+        )
+        # Standalone personal + both keys loaded -> picks personal key.
+        self.assertEqual(
+            mod.pick_signing_key(keys, False, {"ssh-ed25519 AAAAPERSONAL", "ssh-ed25519 AAAAWORK"}, True),
+            ("personal", "ssh-ed25519 AAAAPERSONAL"),
+        )
+        # Work overlay + only personal key loaded in agent -> picks personal key.
+        self.assertEqual(
+            mod.pick_signing_key(keys, True, {"ssh-ed25519 AAAAPERSONAL"}, True),
+            ("personal", "ssh-ed25519 AAAAPERSONAL"),
+        )
+        # macOS 1Password locked (empty agent) + work overlay -> falls back to work key.
+        self.assertEqual(
+            mod.pick_signing_key(keys, True, set(), True),
+            ("work", "ssh-ed25519 AAAAWORK"),
+        )
+        # Headless Linux (no agent keys, no 1Password) -> returns None.
+        self.assertIsNone(mod.pick_signing_key(keys, True, set(), False))
+
 
 if __name__ == "__main__":
     unittest.main()
