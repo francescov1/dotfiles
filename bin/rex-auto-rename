@@ -387,8 +387,6 @@ def run_worker(rex_block: str, prompt: str, cwd: str) -> int:
 def extract_prompt_and_cwd(hook: str, payload: dict) -> tuple[str, str]:
     cwd = str(payload.get("cwd") or os.getcwd())
     if hook == "agy":
-        if payload.get("invocationNum", 0) != 0:
-            return "", cwd
         prompt = str(payload.get("lastUserInput") or "")
         return prompt, cwd
     if hook in ("claude", "codex"):

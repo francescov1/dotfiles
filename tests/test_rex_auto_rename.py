@@ -77,7 +77,7 @@ class RexAutoRenameTests(unittest.TestCase):
         p2, _ = mod.extract_prompt_and_cwd(
             "agy", {"invocationNum": 2, "lastUserInput": "fix prefill cache bug", "cwd": "/repo"}
         )
-        self.assertEqual(p2, "")
+        self.assertEqual(p2, "fix prefill cache bug")
 
         p3, _ = mod.extract_prompt_and_cwd("claude", {"prompt": "audit fleet margins", "cwd": "/repo"})
         self.assertEqual(p3, "audit fleet margins")
