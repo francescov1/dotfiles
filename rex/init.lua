@@ -92,3 +92,9 @@ rex.action{
 }
 
 rex.bind("cmd+n", "new_default_session")
+
+-- Agent resume is handled by rex-resume (covers agy, claude, and codex uniformly,
+-- preserves interactive flags, and notifies resumed sessions after a reboot/restart).
+-- Disable Rex's built-in Claude/Codex trust rules so they never race rex-resume.
+rex.set("resume.trust.claude", false)
+rex.set("resume.trust.codex", false)

@@ -200,6 +200,7 @@ def sync_links(overlays: list[Path], quiet: bool) -> int:
         (HOME / ".codex" / "AGENTS.md", MERGED_AGENTS_PATH),
         (HOME / ".config" / "opencode" / "AGENTS.md", MERGED_AGENTS_PATH),
         (HOME / ".gemini" / "config" / "config.json", DOTFILES_DIR / "gemini-config.json"),
+        (HOME / ".config" / "rex", DOTFILES_DIR / "rex"),
         (HOME / ".config" / "k9s" / "config.yaml", DOTFILES_DIR / "k9s" / "config.yaml"),
         (HOME / ".config" / "k9s" / "views.yaml", DOTFILES_DIR / "k9s" / "views.yaml"),
     ]
@@ -320,6 +321,57 @@ def sync_agent_guard(quiet: bool, force_hooks: bool = False) -> bool:
     return rebuilt
 
 
+def sync_rex_resume(quiet: bool, force_install: bool = False) -> bool:
+    src_dir = DOTFILES_DIR / "rex-resume"
+    bin_path = HOME / ".local" / "bin" / "rex-resume"
+    if not (src_dir / "go.mod").is_file():
+        return False
+
+    hasher = hashlib.sha256()
+    for p in sorted(src_dir.glob("*")):
+        if p.is_file() and (p.suffix == ".go" or p.name in ("go.mod", "go.sum")) and not p.name.endswith("_test.go"):
+            hasher.update(p.name.encode())
+            hasher.update(p.read_bytes())
+    src_hash = hasher.hexdigest()
+    build_stamp = CACHE_DIR / "rex-resume.sha256"
+
+    rebuilt = False
+    if not bin_path.is_file() or not build_stamp.is_file() or build_stamp.read_text().strip() != src_hash:
+        go_bin = shutil.which("go")
+        if not go_bin:
+            return False
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_bin = bin_path.with_name(".rex-resume.tmp")
+        env = os.environ.copy()
+        env["CGO_ENABLED"] = "0"
+        res = subprocess.run(
+            [go_bin, "build", "-ldflags=-s -w", "-o", str(tmp_bin), "."],
+            cwd=str(src_dir),
+            env=env,
+            capture_output=quiet,
+            check=False,
+        )
+        if res.returncode != 0:
+            tmp_bin.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_bin, bin_path)
+        build_stamp.write_text(src_hash + "\n")
+        rebuilt = True
+        if not quiet:
+            print(f"built {bin_path}")
+
+    install_stamp = CACHE_DIR / "rex-resume-installed.sha256"
+    if rebuilt or force_install or not install_stamp.is_file():
+        res = subprocess.run(
+            [str(bin_path), "install"],
+            capture_output=quiet,
+            check=False,
+        )
+        if res.returncode == 0:
+            install_stamp.write_text(src_hash + "\n")
+    return rebuilt
+
+
 def sync_packages(quiet: bool) -> None:
     brew = shutil.which("brew")
     brewfile = DOTFILES_DIR / "Brewfile"
@@ -388,6 +440,7 @@ def main() -> int:
         claude_updated = sync_claude_settings_linux(args.quiet)
         hooks_updated = merge_overlay_gemini_hooks(overlays, args.quiet)
         sync_agent_guard(args.quiet, force_hooks=(claude_updated or hooks_updated))
+        sync_rex_resume(args.quiet, force_install=claude_updated)
 
         if args.packages:
             sync_packages(args.quiet)
