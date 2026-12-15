@@ -187,5 +187,6 @@ else
 fi
 alias cc=claude
 alias agy='agy --dangerously-skip-permissions'
+alias dsync='dot-sync'
 
 alias oc='opencode'

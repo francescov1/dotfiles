@@ -8,5 +8,8 @@ fi
 # rustup appends this to ~/.zshenv; keep it here so the dotfiles link can own the file.
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
-# User-local installs (moshi-hook, uv, claude); in zshenv so non-interactive ssh/mosh commands see them too.
+# User-local installs (moshi-hook, uv, claude, subhop, xagent, dot-sync); in zshenv so non-interactive ssh/mosh commands see them too.
 export PATH="$HOME/.local/bin:$PATH"
+
+# Antigravity CLI auto-compact ceiling (has no settings.json key; Claude uses env in claude-settings.json).
+export AGY_CLI_AUTO_COMPACT_OVERRIDE=250000

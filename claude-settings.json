@@ -1,5 +1,6 @@
 {
   "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250000",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "SECURITY_WARNINGS_STATE_DIR": "/Users/francesco/.claude/security"
   },
@@ -68,6 +69,11 @@
           {
             "type": "command",
             "command": "{ sid=$(jq -r \".session_id // empty\"); [ -n \"$sid\" ] && rm -f \"$HOME\"/.claude/state/waiting/\"$sid\"; [ -n \"$TMUX_PANE\" ] && /opt/homebrew/bin/tmux set -pu -t \"$TMUX_PANE\" window-style; } 2>/dev/null; true"
+          },
+          {
+            "type": "command",
+            "command": "[ -x \"$HOME/.local/bin/rex-auto-rename\" ] && \"$HOME/.local/bin/rex-auto-rename\" --hook claude || true",
+            "async": true
           }
         ]
       }

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically sync dotfiles and merged AGENTS.md
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=15m
+RandomizedDelaySec=2m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

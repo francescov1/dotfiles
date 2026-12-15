@@ -20,7 +20,6 @@
       path: karabiner.json
       force: true
     ~/.aliases: aliases
-    ~/.claude/CLAUDE.md: AGENTS.md
     # Linux gets a copy instead (see the Moshi step). moshi-hook only accepts
     # hooks whose command is exactly its own quoted absolute path
     # ('/home/francesco/.local/bin/moshi-hook' claude-hook); $HOME, ~, bare
@@ -35,18 +34,18 @@
     ~/.config/systemd/user/moshi-hook.service.d/path.conf:
       if: '[ `uname` = Linux ]'
       path: moshi-hook-path.conf
-    ~/.config/systemd/user/cswap-auto.service:
+    ~/.config/systemd/user/dot-sync.service:
       if: '[ `uname` = Linux ]'
-      path: cswap-auto.service
-    ~/.local/bin/cswap-auto:
+      path: dot-sync.service
+    ~/.config/systemd/user/dot-sync.timer:
       if: '[ `uname` = Linux ]'
-      path: cswap-auto
+      path: dot-sync.timer
+    ~/Library/LaunchAgents/com.francesco.dot-sync.plist:
+      if: '[ `uname` = Darwin ]'
+      path: com.francesco.dot-sync.plist
+    ~/.local/bin/dot-sync: bin/dot-sync
     ~/.claude/notify-classifier-prompt.txt: claude-notify-classifier-prompt.txt
-    ~/.codex/AGENTS.md: AGENTS.md
-    ~/.config/opencode/AGENTS.md: AGENTS.md
-    ~/.gemini/config/AGENTS.md: AGENTS.md
     ~/.gemini/config/config.json: gemini-config.json
-    ~/.gemini/config/mcp_config.json: gemini-mcp-config.json
     ~/.config/slate/slate.json:
       if: '[ `uname` = Darwin ]'
       path: slate.json
@@ -126,14 +125,24 @@
       command: test "$(uname)" != Linux || { { [ -x ~/.local/bin/moshi-hook ] || curl -fsSL https://getmoshi.app/install.sh | MOSHI_HOOK_SKIP_FIRST_RUN=1 sh; } && cp --remove-destination claude-settings.json ~/.claude/settings.json && ~/.local/bin/moshi-hook install --target claude && systemctl --user daemon-reload && systemctl --user restart moshi-hook && { ~/.local/bin/moshi-hook status | grep -qE 'status:[[:space:]]+paired' || echo 'Moshi not paired. Run moshi-hook pair --token <token from Moshi app> && moshi-hook service restart'; }; }
       stderr: true
       stdout: true
-    # --managed-python: Homebrew's framework Python can't draw the menu bar item on macOS 26+.
-    # Auto-switch runs inside the menu bar on macOS; the settings file is only seeded once so a toggle-off sticks.
-    - description: Installing claude-swap (macOS menu bar, auto-switch on)
-      command: test "$(uname)" != Darwin || { uv tool install --managed-python 'claude-swap[menubar]' && mkdir -p ~/.claude-swap-backup && { [ -f ~/.claude-swap-backup/menubar_settings.json ] || echo '{"auto_switch_enabled":true}' > ~/.claude-swap-backup/menubar_settings.json; } && ~/.local/bin/cswap menubar --install-service; }
+    - description: Installing subhop
+      command: command -v subhop >/dev/null || [ -x ~/.local/bin/subhop ] || curl -fsSL https://raw.githubusercontent.com/atbe/subhop/main/install.sh | sh
       stderr: true
       stdout: true
-    - description: Installing claude-swap (Linux auto-switch service)
-      command: test "$(uname)" != Linux || { uv tool install --managed-python claude-swap && systemctl --user daemon-reload && systemctl --user enable --now cswap-auto; }
+    - description: Installing xagent and registering MCP hosts
+      command: '{ command -v xagent >/dev/null || [ -x ~/.local/bin/xagent ] || curl -fsSL https://raw.githubusercontent.com/atbe/xagent/main/install.sh | sh; } && { xagent install-mcp || ~/.local/bin/xagent install-mcp; }'
+      stderr: true
+      stdout: true
+    - description: Running dot-sync (merge AGENTS.md and heal links)
+      command: ~/.local/bin/dot-sync --no-pull
+      stderr: true
+      stdout: true
+    - description: Enabling dot-sync timer (Linux)
+      command: test "$(uname)" != Linux || { systemctl --user daemon-reload && systemctl --user enable --now dot-sync.timer; }
+      stderr: true
+      stdout: true
+    - description: Enabling dot-sync LaunchAgent (macOS)
+      command: test "$(uname)" != Darwin || { launchctl unload ~/Library/LaunchAgents/com.francesco.dot-sync.plist 2>/dev/null || true; launchctl load -w ~/Library/LaunchAgents/com.francesco.dot-sync.plist; }
       stderr: true
       stdout: true
     - description: Installing TPM plugins
