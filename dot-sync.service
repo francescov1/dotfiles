@@ -1,6 +1,0 @@
-[Unit]
-Description=Fast idempotent dotfiles sync and AGENTS.md merge
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/dot-sync --quiet

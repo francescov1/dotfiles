@@ -1,20 +1,33 @@
 #!/usr/bin/env python3
-"""Fast, idempotent dotfiles sync & multi-repo AGENTS.md merger.
+"""Manual, verified dotfiles sync & multi-repo AGENTS.md merger (`dsync`).
 
-Tier 1 (default, <1s):
-  - Non-blocking flock (safe under systemd/launchd timers)
-  - Safe git fetch + ff-only merge on clean `main` for personal dotfiles & any
-    configured overlay repos (~/.config/dot-sync/overlays, one path per line)
+Security model:
+  - Runs manually (no unattended background auto-pull timer).
+  - Before pulling `origin/main` in personal dotfiles or any registered overlay repo:
+      * Checks for uncommitted/untracked changes (prints status & skips pull)
+      * Checks branch is `main` and reports unpushed/diverged commits
+      * Verifies the SSH commit signature on `origin/main` against
+        ~/.config/dot-sync/allowed_signers (fail-closed if missing or invalid)
+  - Overlays (~/.config/dot-sync/overlays) contribute ONLY `AGENTS.md` — never
+    executables (`bin/*`) or hooks (`gemini-hooks.json`).
+
+Tier 1 (default):
+  - Verified git sync on personal dotfiles & overlay repos
   - Atomic merge of personal + overlay AGENTS.md into ~/.local/share/agents/AGENTS.md
     (chmod 0444 read-only) and idempotent symlinks for Claude, AGY, Codex, OpenCode
-  - Idempotent symlinks for overlay bin/* and gemini-hooks.json (when present)
-  - Syncs claude-settings.json as a copy (never symlink) when its SHA-256 changes so
-    machine-specific hooks (agent-guard, rex-resume) never dirty the dotfiles repo
+  - Copies claude-settings.json -> ~/.claude/settings.json (never symlink) when changed
+  - Merges personal gemini-hooks.json into ~/.gemini/config/hooks.json
+  - Hash-gated Go build & hook install for agent-guard and rex-resume
 
 Tier 2 (--packages):
-  - Hash-gated Brewfile check (skips instantly when Brewfile SHA-256 is unchanged;
-    runs `brew bundle check --no-upgrade` before installing anything)
+  - Hash-gated Brewfile check (`brew bundle check --no-upgrade` first)
   - Ensures `subhop` and `xagent` are installed and runs `xagent install-mcp`
+
+Signing setup (scoped strictly to dotfiles repos, never global ~/.gitconfig):
+  - `dot-sync --setup-signing "ssh-ed25519 AAAA..."` configures 1Password SSH signing
+    (macOS) / SSH signing (Linux) on the dotfiles repos and writes allowed_signers.
+  - `dot-sync --add-signer "ssh-ed25519 AAAA..."` appends an additional trusted key
+    to ~/.config/dot-sync/allowed_signers without changing signing config.
 """
 
 from __future__ import annotations
@@ -33,9 +46,12 @@ from pathlib import Path
 
 HOME = Path.home()
 DOTFILES_DIR = Path(__file__).resolve().parent.parent
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config"))) / "dot-sync"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", str(HOME / ".cache"))) / "dot-sync"
-OVERLAYS_FILE = Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config"))) / "dot-sync" / "overlays"
+OVERLAYS_FILE = CONFIG_DIR / "overlays"
+ALLOWED_SIGNERS_FILE = CONFIG_DIR / "allowed_signers"
 MERGED_AGENTS_PATH = Path(os.environ.get("XDG_DATA_HOME", str(HOME / ".local" / "share"))) / "agents" / "AGENTS.md"
+ONEPASSWORD_SSH_SIGN = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -60,9 +76,62 @@ def load_overlays() -> list[Path]:
     return repos
 
 
-def git_sync_repo(repo: Path, quiet: bool) -> str:
+def has_allowed_signers(signers_file: Path = ALLOWED_SIGNERS_FILE) -> bool:
+    if not signers_file.is_file():
+        return False
+    for line in signers_file.read_text().splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            return True
+    return False
+
+
+def verify_commit_signature(
+    repo: Path,
+    ref: str,
+    signers_file: Path = ALLOWED_SIGNERS_FILE,
+) -> tuple[bool, str]:
+    """Verify SSH signature on `ref` against `signers_file`. Fails closed."""
+    if not has_allowed_signers(signers_file):
+        return (
+            False,
+            f"missing or empty {signers_file} (run `dot-sync --setup-signing \"<ssh-pubkey>\"`)",
+        )
+    res = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            f"gpg.ssh.allowedSignersFile={signers_file}",
+            "verify-commit",
+            ref,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    msg = (res.stderr or res.stdout).strip()
+    if res.returncode != 0:
+        detail = " | ".join(ln.strip() for ln in msg.splitlines() if ln.strip()) or "commit signature verification failed"
+        return False, detail
+    signer_line = next((ln for ln in msg.splitlines() if "Good" in ln), "verified signature")
+    return True, signer_line
+
+
+def git_sync_repo(
+    repo: Path,
+    quiet: bool,
+    signers_file: Path = ALLOWED_SIGNERS_FILE,
+) -> tuple[str, bool]:
+    """Check status & safely sync `repo` with verified SSH signature.
+    Returns (status_code, ok) where ok=False flags a security block or fetch failure."""
     if not (repo / ".git").exists():
-        return "no-git"
+        return "no-git", True
+
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
 
@@ -77,28 +146,182 @@ def git_sync_repo(repo: Path, quiet: bool) -> str:
         )
 
     try:
-        branch_res = run_git("rev-parse", "--abbrev-ref", "HEAD", timeout=10)
-        branch = branch_res.stdout.strip()
+        branch = run_git("rev-parse", "--abbrev-ref", "HEAD", timeout=10).stdout.strip()
+        dirty_lines = [ln for ln in run_git("status", "--porcelain", timeout=10).stdout.splitlines() if ln.strip()]
+
+        if dirty_lines:
+            if not quiet:
+                print(f"[{repo.name}] SKIP pull: {len(dirty_lines)} uncommitted/untracked change(s) on '{branch}':")
+                for ln in dirty_lines[:10]:
+                    print(f"    {ln}")
+                if len(dirty_lines) > 10:
+                    print(f"    ... (+{len(dirty_lines) - 10} more)")
+            return "skipped-dirty", True
+
+        if branch != "main":
+            if not quiet:
+                print(f"[{repo.name}] SKIP pull: checked out on '{branch}' (expected 'main')")
+            return f"skipped-branch:{branch}", True
+
         fetch_res = run_git("fetch", "origin", "main", "--quiet", timeout=25)
         if fetch_res.returncode != 0:
-            return f"fetch-failed:{fetch_res.stderr.strip()[:120]}"
-        if branch != "main":
-            return f"skipped-branch:{branch}"
-        dirty = run_git("status", "--porcelain", timeout=10).stdout.strip()
-        if dirty:
-            return "skipped-dirty"
+            err = fetch_res.stderr.strip()[:160]
+            if not quiet:
+                print(f"[{repo.name}] ERROR fetch failed: {err}", file=sys.stderr)
+            return f"fetch-failed:{err}", False
+
         head = run_git("rev-parse", "HEAD", timeout=10).stdout.strip()
         remote = run_git("rev-parse", "origin/main", timeout=10).stdout.strip()
+
+        counts = run_git("rev-list", "--left-right", "--count", "HEAD...origin/main", timeout=10).stdout.strip().split()
+        ahead = int(counts[0]) if len(counts) == 2 and counts[0].isdigit() else 0
+        behind = int(counts[1]) if len(counts) == 2 and counts[1].isdigit() else 0
+
+        if ahead > 0 and behind > 0:
+            if not quiet:
+                print(
+                    f"[{repo.name}] SKIP pull: diverged ({ahead} local ahead, {behind} remote behind) — reconcile manually"
+                )
+            return "diverged", True
+
+        if ahead > 0 and behind == 0:
+            if not quiet:
+                print(f"[{repo.name}] ahead of origin/main by {ahead} unpushed commit(s) ({head[:7]})")
+            return "ahead", True
+
         if head == remote:
-            return "up-to-date"
+            if not quiet:
+                print(f"[{repo.name}] up-to-date ({head[:7]})")
+            return "up-to-date", True
+
+        # Remote has new commits: verify SSH commit signature before fast-forwarding.
+        sig_ok, sig_detail = verify_commit_signature(repo, "origin/main", signers_file=signers_file)
+        if not sig_ok:
+            print(
+                f"[{repo.name}] BLOCKED pull ({head[:7]} -> {remote[:7]}): untrusted or unsigned commit — {sig_detail}",
+                file=sys.stderr,
+            )
+            return "blocked-unsigned", False
+
         merge_res = run_git("merge", "--ff-only", "origin/main", timeout=20)
         if merge_res.returncode != 0:
-            return f"ff-failed:{merge_res.stderr.strip()[:120]}"
+            err = merge_res.stderr.strip()[:160]
+            print(f"[{repo.name}] ERROR ff-only merge failed: {err}", file=sys.stderr)
+            return f"ff-failed:{err}", False
+
         if not quiet:
-            print(f"updated {repo.name}: {head[:7]} -> {remote[:7]}")
-        return "updated"
+            print(f"[{repo.name}] updated {head[:7]} -> {remote[:7]} ({sig_detail})")
+        return "updated", True
     except subprocess.TimeoutExpired:
-        return "timeout"
+        print(f"[{repo.name}] ERROR git operation timed out", file=sys.stderr)
+        return "timeout", False
+
+
+def _collect_user_emails(repos: list[Path]) -> list[str]:
+    emails: list[str] = []
+    seen: set[str] = set()
+    for repo in repos:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "config", "--get", "user.email"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        em = res.stdout.strip()
+        if em and em not in seen:
+            seen.add(em)
+            emails.append(em)
+    for flag in ("--global",):
+        res = subprocess.run(
+            ["git", "config", flag, "--get", "user.email"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        em = res.stdout.strip()
+        if em and em not in seen:
+            seen.add(em)
+            emails.append(em)
+    return emails or ["*"]
+
+
+def _normalize_pubkey(raw: str) -> str:
+    text = raw.strip()
+    if os.path.isfile(os.path.expanduser(text)):
+        text = Path(os.path.expanduser(text)).read_text().strip()
+    parts = text.split()
+    if len(parts) < 2 or not parts[0].startswith(("ssh-", "sk-ssh-", "ecdsa-sha2-")):
+        raise ValueError(
+            "expected an SSH public key string (e.g. 'ssh-ed25519 AAAA...') or path to a .pub file"
+        )
+    return " ".join(parts[:2])
+
+
+def write_allowed_signer(pubkey: str, emails: list[str], replace: bool) -> None:
+    key = _normalize_pubkey(pubkey)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    existing: list[str] = []
+    if not replace and ALLOWED_SIGNERS_FILE.is_file():
+        existing = [ln.rstrip("\n") for ln in ALLOWED_SIGNERS_FILE.read_text().splitlines() if ln.strip()]
+
+    principal = ",".join(emails)
+    entry = f'{principal} namespaces="git" {key}'
+    if entry not in existing:
+        existing.append(entry)
+
+    ALLOWED_SIGNERS_FILE.write_text("\n".join(existing) + "\n")
+    os.chmod(ALLOWED_SIGNERS_FILE, 0o600)
+
+
+def configure_repo_signing(repo: Path, pubkey: str) -> None:
+    """Configure SSH commit signing strictly in `repo/.git/config` (never global)."""
+    if not (repo / ".git").exists():
+        return
+    key = _normalize_pubkey(pubkey)
+    settings = [
+        ("gpg.format", "ssh"),
+        ("commit.gpgsign", "true"),
+        ("user.signingkey", key),
+        ("gpg.ssh.allowedSignersFile", str(ALLOWED_SIGNERS_FILE)),
+    ]
+    for k, v in settings:
+        subprocess.run(["git", "-C", str(repo), "config", "--local", k, v], check=True)
+
+    if platform.system() == "Darwin" and Path(ONEPASSWORD_SSH_SIGN).is_file():
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "--local", "gpg.ssh.program", ONEPASSWORD_SSH_SIGN],
+            check=True,
+        )
+    else:
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "--local", "--unset", "gpg.ssh.program"],
+            check=False,
+            capture_output=True,
+        )
+
+
+def run_setup_signing(pubkey: str, add_only: bool) -> int:
+    overlays = load_overlays()
+    repos = [DOTFILES_DIR, *overlays]
+    try:
+        emails = _collect_user_emails(repos)
+        write_allowed_signer(pubkey, emails, replace=(not add_only))
+        if not add_only:
+            for repo in repos:
+                configure_repo_signing(repo, pubkey)
+    except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+        print(f"error configuring signing: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"trusted signer saved to {ALLOWED_SIGNERS_FILE} (principals: {', '.join(emails)})")
+    if not add_only:
+        for repo in repos:
+            print(f"enabled repo-local SSH commit signing in {repo}")
+        if platform.system() == "Darwin" and Path(ONEPASSWORD_SSH_SIGN).is_file():
+            print(f"using 1Password SSH signer: {ONEPASSWORD_SSH_SIGN}")
+        elif platform.system() == "Darwin":
+            print(f"note: {ONEPASSWORD_SSH_SIGN} not found; install 1Password or set gpg.ssh.program locally")
+    return 0
 
 
 def ensure_symlink(link_path: Path, target: Path, quiet: bool) -> bool:
@@ -194,7 +417,8 @@ def sync_claude_settings(quiet: bool) -> bool:
     return True
 
 
-def sync_links(overlays: list[Path], quiet: bool) -> int:
+def sync_links(quiet: bool) -> int:
+    """Link personal dotfiles assets only. Overlays never install executables."""
     changed = 0
     targets = [
         (HOME / ".local" / "bin" / "dot-sync", DOTFILES_DIR / "bin" / "dot-sync"),
@@ -218,32 +442,20 @@ def sync_links(overlays: list[Path], quiet: bool) -> int:
     for link_path, target in targets:
         if target.exists() and ensure_symlink(link_path, target, quiet):
             changed += 1
-
-    for ov in overlays:
-        ov_bin = ov / "bin"
-        if ov_bin.is_dir():
-            for item in sorted(ov_bin.iterdir()):
-                if item.is_file() and os.access(item, os.X_OK):
-                    if ensure_symlink(HOME / ".local" / "bin" / item.name, item, quiet):
-                        changed += 1
-
     return changed
 
 
-def merge_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
-    """Merge personal and overlay gemini-hooks.json entries into ~/.gemini/config/hooks.json
-    without clobbering hooks managed by tools like agent-guard."""
-    hook_docs: list[dict] = []
-    for base in [DOTFILES_DIR, *overlays]:
-        hooks_file = base / "gemini-hooks.json"
-        if hooks_file.is_file():
-            try:
-                data = json.loads(hooks_file.read_text())
-                if isinstance(data, dict):
-                    hook_docs.append(data)
-            except json.JSONDecodeError:
-                continue
-    if not hook_docs:
+def merge_gemini_hooks(quiet: bool) -> bool:
+    """Merge personal gemini-hooks.json entries into ~/.gemini/config/hooks.json
+    without clobbering hooks managed by agent-guard. Overlays are never trusted for hooks."""
+    hooks_file = DOTFILES_DIR / "gemini-hooks.json"
+    if not hooks_file.is_file():
+        return False
+    try:
+        doc = json.loads(hooks_file.read_text())
+        if not isinstance(doc, dict):
+            return False
+    except json.JSONDecodeError:
         return False
 
     dst = HOME / ".gemini" / "config" / "hooks.json"
@@ -259,8 +471,7 @@ def merge_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
             current = {}
 
     merged = dict(current)
-    for doc in hook_docs:
-        merged.update(doc)
+    merged.update(doc)
 
     if not was_symlink and dst.is_file() and merged == current:
         return False
@@ -419,11 +630,26 @@ def sync_packages(quiet: bool) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Fast idempotent dotfiles sync & AGENTS.md merger.")
+    parser = argparse.ArgumentParser(description="Manual, signature-verified dotfiles sync & AGENTS.md merger.")
     parser.add_argument("--no-pull", action="store_true", help="Skip git fetch/pull; only merge and heal links.")
     parser.add_argument("--packages", action="store_true", help="Also run hash-gated package & CLI sync.")
     parser.add_argument("--quiet", action="store_true", help="Suppress non-error output.")
+    parser.add_argument(
+        "--setup-signing",
+        metavar="SSH_PUBKEY",
+        help="Configure repo-local SSH commit signing (1Password on macOS) and trust this key.",
+    )
+    parser.add_argument(
+        "--add-signer",
+        metavar="SSH_PUBKEY",
+        help="Append an additional trusted SSH public key to ~/.config/dot-sync/allowed_signers.",
+    )
     args = parser.parse_args()
+
+    if args.setup_signing:
+        return run_setup_signing(args.setup_signing, add_only=False)
+    if args.add_signer:
+        return run_setup_signing(args.add_signer, add_only=True)
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     lock_file = (CACHE_DIR / "sync.lock").open("w")
@@ -432,17 +658,22 @@ def main() -> int:
     except BlockingIOError:
         return 0
 
+    exit_code = 0
     try:
         overlays = load_overlays()
         if not args.no_pull:
-            git_sync_repo(DOTFILES_DIR, args.quiet)
+            _, ok = git_sync_repo(DOTFILES_DIR, args.quiet)
+            if not ok:
+                exit_code = 1
             for ov in overlays:
-                git_sync_repo(ov, args.quiet)
+                _, ok = git_sync_repo(ov, args.quiet)
+                if not ok:
+                    exit_code = 1
 
         merge_agents_md(overlays, args.quiet)
-        sync_links(overlays, args.quiet)
+        sync_links(args.quiet)
         claude_updated = sync_claude_settings(args.quiet)
-        hooks_updated = merge_gemini_hooks(overlays, args.quiet)
+        hooks_updated = merge_gemini_hooks(args.quiet)
         sync_agent_guard(args.quiet, force_hooks=(claude_updated or hooks_updated))
         sync_rex_resume(args.quiet, force_install=claude_updated)
 
@@ -451,7 +682,7 @@ def main() -> int:
     finally:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         lock_file.close()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

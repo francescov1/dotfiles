@@ -20,15 +20,6 @@
       path: karabiner.json
       force: true
     ~/.aliases: aliases
-    ~/.config/systemd/user/dot-sync.service:
-      if: '[ `uname` = Linux ]'
-      path: dot-sync.service
-    ~/.config/systemd/user/dot-sync.timer:
-      if: '[ `uname` = Linux ]'
-      path: dot-sync.timer
-    ~/Library/LaunchAgents/com.francesco.dot-sync.plist:
-      if: '[ `uname` = Darwin ]'
-      path: com.francesco.dot-sync.plist
     ~/.local/bin/dot-sync: bin/dot-sync
     ~/.config/k9s/config.yaml: k9s/config.yaml
     ~/.config/k9s/views.yaml: k9s/views.yaml
@@ -131,14 +122,6 @@
       stdout: true
     - description: Running dot-sync (merge AGENTS.md and heal links)
       command: ~/.local/bin/dot-sync --no-pull
-      stderr: true
-      stdout: true
-    - description: Enabling dot-sync timer (Linux)
-      command: test "$(uname)" != Linux || { systemctl --user daemon-reload && systemctl --user enable --now dot-sync.timer; }
-      stderr: true
-      stdout: true
-    - description: Enabling dot-sync LaunchAgent (macOS)
-      command: test "$(uname)" != Darwin || { launchctl unload ~/Library/LaunchAgents/com.francesco.dot-sync.plist 2>/dev/null || true; launchctl load -w ~/Library/LaunchAgents/com.francesco.dot-sync.plist; }
       stderr: true
       stdout: true
     - description: Installing TPM plugins
