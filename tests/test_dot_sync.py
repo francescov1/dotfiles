@@ -212,6 +212,25 @@ class DotSyncSecurityTests(unittest.TestCase):
         # Headless Linux (no agent keys, no 1Password) -> returns None.
         self.assertIsNone(mod.pick_signing_key(keys, True, set(), False))
 
+    def test_merge_codex_hooks_preserves_existing_and_is_idempotent(self):
+        codex_dir = self.root / ".codex"
+        codex_dir.mkdir()
+        hooks_path = codex_dir / "hooks.json"
+        hooks_path.write_text(
+            '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/bin/rex-resume hook --agent codex","timeout":5}]}]}}\n'
+        )
+        bin_path = Path("/usr/local/bin/rex-auto-rename")
+        self.assertTrue(mod.merge_codex_hooks(quiet=True, hooks_path=hooks_path, bin_path=bin_path))
+        # Second call is a clean no-op.
+        self.assertFalse(mod.merge_codex_hooks(quiet=True, hooks_path=hooks_path, bin_path=bin_path))
+        import json
+        doc = json.loads(hooks_path.read_text())
+        self.assertIn("SessionStart", doc["hooks"])
+        self.assertEqual(
+            doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "/usr/local/bin/rex-auto-rename --hook codex",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

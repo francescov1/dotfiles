@@ -18,6 +18,8 @@ class RexAutoRenameTests(unittest.TestCase):
         self.assertTrue(mod.is_default_label("Window 92be237a", "/tmp"))
         self.assertTrue(mod.is_default_label("Window d8875c4b", "/tmp"))
         self.assertTrue(mod.is_default_label("Antigravity", "/tmp"))
+        self.assertTrue(mod.is_default_label("Claude Code", "/tmp"))
+        self.assertTrue(mod.is_default_label("Codex", "/tmp"))
         self.assertTrue(mod.is_default_label("backend", "/home/francesco/Projects/app/backend"))
         self.assertFalse(mod.is_default_label("Agents Md review", "/home/francesco"))
         self.assertFalse(mod.is_default_label("autoscaler-audit", "/home/francesco/Projects/app"))
@@ -79,6 +81,10 @@ class RexAutoRenameTests(unittest.TestCase):
 
         p3, _ = mod.extract_prompt_and_cwd("claude", {"prompt": "audit fleet margins", "cwd": "/repo"})
         self.assertEqual(p3, "audit fleet margins")
+
+        p4, cwd4 = mod.extract_prompt_and_cwd("codex", {"prompt": "fix ENG-420 routing bug", "cwd": "/repo"})
+        self.assertEqual(p4, "fix ENG-420 routing bug")
+        self.assertEqual(cwd4, "/repo")
 
     def test_extract_ticket_id(self):
         self.assertEqual(

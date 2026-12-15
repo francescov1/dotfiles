@@ -595,6 +595,79 @@ def merge_gemini_hooks(quiet: bool) -> bool:
     return True
 
 
+def merge_codex_hooks(
+    quiet: bool,
+    hooks_path: Path | None = None,
+    bin_path: Path | None = None,
+) -> bool:
+    """Idempotently add rex-auto-rename UserPromptSubmit hook into ~/.codex/hooks.json
+    without clobbering hooks managed by agent-guard or rex-resume."""
+    dst = hooks_path or (HOME / ".codex" / "hooks.json")
+    if not dst.parent.is_dir():
+        return False
+    cmd = f"{bin_path or (HOME / '.local' / 'bin' / 'rex-auto-rename')} --hook codex"
+    marker = "rex-auto-rename --hook codex"
+
+    current: dict = {}
+    if dst.is_file():
+        try:
+            loaded = json.loads(dst.read_text())
+            if isinstance(loaded, dict):
+                current = loaded
+        except (OSError, json.JSONDecodeError):
+            return False
+
+    hooks = current.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        return False
+    entries = hooks.get("UserPromptSubmit")
+    if not isinstance(entries, list):
+        entries = []
+
+    changed = False
+    found = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        inner = entry.get("hooks")
+        if not isinstance(inner, list):
+            continue
+        for h in inner:
+            if isinstance(h, dict) and marker in str(h.get("command", "")):
+                found = True
+                if h.get("command") != cmd or h.get("timeout") != 5 or h.get("type") != "command":
+                    h["type"] = "command"
+                    h["command"] = cmd
+                    h["timeout"] = 5
+                    changed = True
+                break
+        if found:
+            break
+
+    if not found:
+        entries.append(
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cmd,
+                        "timeout": 5,
+                    }
+                ]
+            }
+        )
+        hooks["UserPromptSubmit"] = entries
+        changed = True
+
+    if not changed:
+        return False
+
+    dst.write_text(json.dumps(current, indent=2) + "\n")
+    if not quiet:
+        print(f"merged rex-auto-rename hook into {dst}")
+    return True
+
+
 def sync_agent_guard(quiet: bool, force_hooks: bool = False) -> bool:
     guard_dir = DOTFILES_DIR / "guardrails"
     bin_path = HOME / ".local" / "bin" / "agent-guard"
@@ -787,6 +860,7 @@ def main() -> int:
         hooks_updated = merge_gemini_hooks(args.quiet)
         sync_agent_guard(args.quiet, force_hooks=(claude_updated or hooks_updated))
         sync_rex_resume(args.quiet, force_install=claude_updated)
+        merge_codex_hooks(args.quiet)
 
         if args.packages:
             sync_packages(args.quiet)
