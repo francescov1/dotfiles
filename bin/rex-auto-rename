@@ -36,10 +36,11 @@ DEFAULT_LABELS = {
     "untitled",
     "claude",
     "agy",
+    "antigravity",
     "codex",
 }
 
-DEFAULT_LABEL_RE = re.compile(r"^(window|tab|shell|pane)[\s_-]*\d*$", re.IGNORECASE)
+DEFAULT_LABEL_RE = re.compile(r"^(window|tab|shell|pane)[\s_-]*([0-9a-f]{1,12})?$", re.IGNORECASE)
 
 TICKET_RE = re.compile(r"\b([A-Za-z]{2,5}-\d{2,6})\b")
 NON_TICKET_PREFIXES = {
@@ -267,6 +268,7 @@ def generate_title_with_llm(
                 '{"disableAllHooks":true}',
                 "--tools",
                 "",
+                "--",
                 llm_prompt,
             ],
             capture_output=True,
