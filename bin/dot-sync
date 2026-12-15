@@ -195,6 +195,7 @@ def sync_links(overlays: list[Path], quiet: bool) -> int:
     changed = 0
     targets = [
         (HOME / ".local" / "bin" / "dot-sync", DOTFILES_DIR / "bin" / "dot-sync"),
+        (HOME / ".local" / "bin" / "rex-auto-rename", DOTFILES_DIR / "bin" / "rex-auto-rename"),
         (HOME / ".claude" / "CLAUDE.md", MERGED_AGENTS_PATH),
         (HOME / ".gemini" / "config" / "AGENTS.md", MERGED_AGENTS_PATH),
         (HOME / ".codex" / "AGENTS.md", MERGED_AGENTS_PATH),
@@ -226,20 +227,20 @@ def sync_links(overlays: list[Path], quiet: bool) -> int:
     return changed
 
 
-def merge_overlay_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
-    """Merge any overlay gemini-hooks.json entries into ~/.gemini/config/hooks.json
+def merge_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
+    """Merge personal and overlay gemini-hooks.json entries into ~/.gemini/config/hooks.json
     without clobbering hooks managed by tools like agent-guard."""
-    overlay_docs: list[dict] = []
-    for ov in overlays:
-        ov_hooks = ov / "gemini-hooks.json"
-        if ov_hooks.is_file():
+    hook_docs: list[dict] = []
+    for base in [DOTFILES_DIR, *overlays]:
+        hooks_file = base / "gemini-hooks.json"
+        if hooks_file.is_file():
             try:
-                data = json.loads(ov_hooks.read_text())
+                data = json.loads(hooks_file.read_text())
                 if isinstance(data, dict):
-                    overlay_docs.append(data)
+                    hook_docs.append(data)
             except json.JSONDecodeError:
                 continue
-    if not overlay_docs:
+    if not hook_docs:
         return False
 
     dst = HOME / ".gemini" / "config" / "hooks.json"
@@ -255,7 +256,7 @@ def merge_overlay_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
             current = {}
 
     merged = dict(current)
-    for doc in overlay_docs:
+    for doc in hook_docs:
         merged.update(doc)
 
     if not was_symlink and dst.is_file() and merged == current:
@@ -266,7 +267,7 @@ def merge_overlay_gemini_hooks(overlays: list[Path], quiet: bool) -> bool:
         dst.unlink()
     dst.write_bytes(new_bytes)
     if not quiet:
-        print(f"merged overlay hooks into {dst}")
+        print(f"merged hooks into {dst}")
     return True
 
 
@@ -438,7 +439,7 @@ def main() -> int:
         merge_agents_md(overlays, args.quiet)
         sync_links(overlays, args.quiet)
         claude_updated = sync_claude_settings_linux(args.quiet)
-        hooks_updated = merge_overlay_gemini_hooks(overlays, args.quiet)
+        hooks_updated = merge_gemini_hooks(overlays, args.quiet)
         sync_agent_guard(args.quiet, force_hooks=(claude_updated or hooks_updated))
         sync_rex_resume(args.quiet, force_install=claude_updated)
 

@@ -1,0 +1,11 @@
+{
+  "rex-auto-rename": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/rex-auto-rename --hook agy",
+        "timeout": 5
+      }
+    ]
+  }
+}

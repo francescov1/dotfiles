@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Auto-rename an unnamed Rex window when an agent session starts in it.
+
+Supports Antigravity (PreInvocation hook) and Claude Code (UserPromptSubmit hook).
+Fast path (<15ms) checks env + per-window stamp, spawns a detached background worker
+so it never blocks interactive agent turns, preserves manually named tabs, and ensures
+the generated 2-4 word label never collides with existing Rex window names.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "rex-auto-rename"
+
+DEFAULT_LABELS = {
+    "",
+    "window",
+    "shell",
+    "zsh",
+    "bash",
+    "sh",
+    "fish",
+    "terminal",
+    "~",
+    "home",
+    "new window",
+    "untitled",
+    "claude",
+    "agy",
+    "codex",
+}
+
+DEFAULT_LABEL_RE = re.compile(r"^(window|tab|shell|pane)[\s_-]*\d*$", re.IGNORECASE)
+
+TICKET_RE = re.compile(r"\b([A-Za-z]{2,5}-\d{2,6})\b")
+NON_TICKET_PREFIXES = {
+    "utf", "sha", "iso", "rfc", "cve", "http", "https", "tls", "ssl", "aes",
+    "rsa", "fp", "bf", "int", "uint", "gpt", "glm", "llama", "qwen", "kimi",
+}
+IGNORED_BRANCHES = {"", "HEAD", "main", "master", "development", "dev"}
+
+STYLE_EXAMPLES = [
+    "eng-2354-routing-fix",
+    "pre-emption protection",
+    "autoscaler-audit",
+    "agents md review",
+    "cache-errors",
+    "spec scheduling",
+    "subhop",
+]
+
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "done", "for", "from", "get",
+    "going", "got", "had", "has", "have", "here", "how", "i", "id", "if", "im",
+    "in", "into", "is", "it", "its", "just", "know", "let", "lets", "like",
+    "look", "make", "me", "more", "my", "need", "now", "of", "ok", "okay", "on",
+    "one", "or", "our", "out", "please", "pls", "plz", "really", "right", "see",
+    "should", "so", "some", "start", "still", "sure", "take", "tell", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "to",
+    "try", "u", "up", "us", "use", "using", "want", "wanna", "was", "we",
+    "were", "what", "when", "where", "which", "who", "why", "will", "with",
+    "would", "ya", "yeah", "yes", "you", "your", "ur",
+}
+
+TRIVIAL_PROMPTS = {
+    "hi", "hey", "hello", "gm", "continue", "resume", "ok", "okay", "yes", "no",
+    "go", "status", "status update", "help", "ping", "test",
+}
+
+
+def normalize_label(label: str) -> str:
+    return re.sub(r"[\s_-]+", " ", label.strip().lower()).strip()
+
+
+def is_default_label(label: str, cwd: str) -> bool:
+    raw = (label or "").strip()
+    low = raw.lower()
+    if low in DEFAULT_LABELS:
+        return True
+    if DEFAULT_LABEL_RE.match(low):
+        return True
+    if cwd:
+        base = os.path.basename(cwd.rstrip("/")).lower()
+        if base and low == base:
+            return True
+    return False
+
+
+def is_meaningful_prompt(prompt: str) -> bool:
+    text = prompt.strip()
+    if len(text) < 8:
+        return False
+    low = re.sub(r"[.!?]+$", "", text.lower()).strip()
+    if low in TRIVIAL_PROMPTS:
+        return False
+    if text.startswith("/") and " " not in text:
+        return False
+    return True
+
+
+def sanitize_title(raw: str) -> str:
+    text = raw.strip().splitlines()[0] if raw.strip() else ""
+    text = re.sub(r"^[`\"'*#\-\d.\s]+|[`\"'*#\-\s]+$", "", text)
+    text = re.sub(r"[^a-zA-Z0-9\s\-_/+.]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    words = text.split()
+    if len(words) > 4:
+        text = " ".join(words[:4])
+    if len(text) > 36:
+        text = text[:36].rstrip(" -_/")
+    return text.lower()
+
+
+def current_git_branch(cwd: str) -> str:
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    branch = proc.stdout.strip()
+    return "" if branch in IGNORED_BRANCHES else branch
+
+
+def _find_ticket(text: str) -> str | None:
+    for match in TICKET_RE.finditer(text or ""):
+        token = match.group(1).lower()
+        prefix = token.split("-", 1)[0]
+        if prefix not in NON_TICKET_PREFIXES:
+            return token
+    return None
+
+
+def extract_ticket_id(prompt: str, branch: str = "") -> str | None:
+    return _find_ticket(prompt) or _find_ticket(branch)
+
+
+def format_with_ticket(desc: str, ticket_id: str | None) -> str:
+    if not ticket_id:
+        return sanitize_title(desc) or "agent-session"
+    tid = ticket_id.lower()
+    cleaned = re.sub(re.escape(tid), " ", desc or "", flags=re.IGNORECASE)
+    cleaned = sanitize_title(cleaned)
+    words = [w for w in re.split(r"[\s_\-/]+", cleaned) if w]
+    slug = "-".join(words[:3])
+    if not slug:
+        return tid
+    combined = f"{tid}-{slug}"
+    if len(combined) <= 36:
+        return combined
+    prefix = f"{tid}-"
+    budget = 36 - len(prefix)
+    if budget <= 0:
+        return tid[:36]
+    trimmed = slug[:budget].rstrip("-")
+    if len(slug) > budget and "-" in trimmed:
+        before_cut = trimmed.rsplit("-", 1)[0]
+        if before_cut:
+            trimmed = before_cut
+    return f"{prefix}{trimmed}" if trimmed else tid
+
+
+def fallback_title(prompt: str, ticket_id: str | None = None) -> str:
+    # Strip URLs, file paths, and leading slash commands while preserving command name if informative.
+    cleaned = re.sub(r"https?://\S+", " ", prompt)
+    cleaned = re.sub(r"^/\S+\s*", "", cleaned)
+    if ticket_id:
+        cleaned = re.sub(re.escape(ticket_id), " ", cleaned, flags=re.IGNORECASE)
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{1,24}", cleaned)
+    picked: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        low = tok.lower().strip("._-")
+        if not low or low in STOPWORDS or low in seen or low.isdigit():
+            continue
+        seen.add(low)
+        picked.append(low)
+        if len(picked) >= 3:
+            break
+    if not picked:
+        return "agent-session"
+    return sanitize_title(" ".join(picked)) or "agent-session"
+
+
+def ensure_unique_title(candidate: str, existing_labels: list[str]) -> str:
+    base = sanitize_title(candidate) or "agent-session"
+    taken = {normalize_label(lbl) for lbl in existing_labels if lbl and lbl.strip()}
+    if normalize_label(base) not in taken:
+        return base
+    for n in range(2, 100):
+        suffix = f" {n}"
+        trimmed = base[: 36 - len(suffix)].rstrip(" -_/")
+        attempt = f"{trimmed}{suffix}"
+        if normalize_label(attempt) not in taken:
+            return attempt
+    return f"{base[:30]}-{hashlib.sha1(base.encode()).hexdigest()[:4]}"
+
+
+def generate_title_with_llm(
+    prompt: str,
+    existing_labels: list[str],
+    ticket_id: str | None = None,
+) -> str | None:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        local_claude = Path.home() / ".local" / "bin" / "claude"
+        if local_claude.is_file() and os.access(local_claude, os.X_OK):
+            claude_bin = str(local_claude)
+    if not claude_bin:
+        return None
+
+    examples_str = ", ".join(STYLE_EXAMPLES)
+    existing_str = ", ".join(sorted(set(lbl for lbl in existing_labels if lbl.strip()))) or "(none)"
+    if ticket_id:
+        llm_prompt = (
+            "Generate a very short hyphenated description (2 to 3 words, max 24 chars, lowercase, "
+            "words separated by hyphens) summarizing what this coding-agent session is doing.\n"
+            f"It will be prefixed with '{ticket_id}-' automatically, so do NOT include '{ticket_id}'.\n"
+            "Style examples for the description part: routing-fix, autoscaler-audit, kv-cache-bug, prefill-crash.\n"
+            f"Existing tab names you MUST NOT duplicate or closely collide with: {existing_str}.\n"
+            "Output ONLY the short hyphenated description — no quotes, no punctuation, no explanation.\n\n"
+            f"User prompt:\n{prompt[:600]}"
+        )
+    else:
+        llm_prompt = (
+            "Generate a very short Rex terminal tab label (2 to 3 words, max 30 chars, lowercase) "
+            "summarizing what this coding-agent session is doing.\n"
+            f"Style examples from existing tabs: {examples_str}.\n"
+            f"Existing tab names you MUST NOT duplicate or closely collide with: {existing_str}.\n"
+            "Output ONLY the label text — no quotes, no punctuation, no explanation.\n\n"
+            f"User prompt:\n{prompt[:600]}"
+        )
+
+    env = os.environ.copy()
+    env["REX_AUTO_RENAME_ACTIVE"] = "1"
+    env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
+    env.pop("REX_BLOCK", None)
+
+    try:
+        proc = subprocess.run(
+            [
+                claude_bin,
+                "-p",
+                "--model",
+                "haiku",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--settings",
+                '{"disableAllHooks":true}',
+                "--tools",
+                "",
+                llm_prompt,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    if proc.returncode != 0:
+        return None
+    title = sanitize_title(proc.stdout)
+    return title if len(title) >= 2 else None
+
+
+def find_window_for_block(rex_ls_data: dict, rex_block: str) -> tuple[str | None, str, list[str]]:
+    windows = rex_ls_data.get("windows") or []
+    target_id: str | None = None
+    target_label = ""
+    other_labels: list[str] = []
+
+    for win in windows:
+        wid = win.get("window_id") or ""
+        wlabel = win.get("label") or ""
+        matched = False
+        for layer in win.get("layers") or []:
+            for blk in layer.get("blocks") or []:
+                if blk.get("block_id") == rex_block:
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            target_id = wid
+            target_label = wlabel
+        elif wlabel:
+            other_labels.append(wlabel)
+
+    return target_id, target_label, other_labels
+
+
+def stamp_path(key: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", key)
+    return CACHE_DIR / f"{safe}.done"
+
+
+def run_worker(rex_block: str, prompt: str, cwd: str) -> int:
+    if not rex_block or not is_meaningful_prompt(prompt):
+        return 0
+    rex_bin = shutil.which("rex")
+    if not rex_bin:
+        return 0
+
+    try:
+        proc = subprocess.run(
+            [rex_bin, "window", "ls", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return 0
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return 0
+
+    window_id, current_label, other_labels = find_window_for_block(data, rex_block)
+    if not window_id:
+        return 0
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    win_stamp = stamp_path(window_id)
+    if win_stamp.exists():
+        return 0
+
+    if not is_default_label(current_label, cwd):
+        win_stamp.write_text(f"preserved:{current_label}\n")
+        return 0
+
+    branch = current_git_branch(cwd)
+    ticket_id = extract_ticket_id(prompt, branch)
+    raw_desc = (
+        generate_title_with_llm(prompt, other_labels, ticket_id=ticket_id)
+        or fallback_title(prompt, ticket_id=ticket_id)
+    )
+    candidate = format_with_ticket(raw_desc, ticket_id)
+    final_title = ensure_unique_title(candidate, other_labels)
+
+    try:
+        res = subprocess.run(
+            [rex_bin, "window", "rename", window_id, final_title],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+
+    if res.returncode == 0:
+        win_stamp.write_text(f"renamed:{final_title}\n")
+    return 0
+
+
+def extract_prompt_and_cwd(hook: str, payload: dict) -> tuple[str, str]:
+    cwd = str(payload.get("cwd") or os.getcwd())
+    if hook == "agy":
+        if payload.get("invocationNum", 0) != 0:
+            return "", cwd
+        prompt = str(payload.get("lastUserInput") or "")
+        return prompt, cwd
+    if hook == "claude":
+        prompt = str(payload.get("prompt") or "")
+        return prompt, cwd
+    return "", cwd
+
+
+def handle_hook(hook: str) -> int:
+    if hook == "agy":
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+
+    if os.environ.get("REX_AUTO_RENAME_ACTIVE") == "1":
+        return 0
+    rex_block = os.environ.get("REX_BLOCK", "").strip()
+    if not rex_block:
+        return 0
+
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return 0
+
+    prompt, cwd = extract_prompt_and_cwd(hook, payload)
+    if not is_meaningful_prompt(prompt):
+        return 0
+
+    # Fast per-block debounce so subsequent turns exit in <5ms without spawning.
+    block_stamp = stamp_path(f"block_{rex_block}")
+    if block_stamp.exists():
+        return 0
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    block_stamp.write_text("dispatched\n")
+
+    env = os.environ.copy()
+    env["REX_AUTO_RENAME_ACTIVE"] = "1"
+    try:
+        subprocess.Popen(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--worker",
+                "--rex-block",
+                rex_block,
+                "--cwd",
+                cwd,
+                "--prompt",
+                prompt[:800],
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError:
+        return 0
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Auto-rename unnamed Rex windows on agent start.")
+    parser.add_argument("--hook", choices=["agy", "claude"], help="Run as a lifecycle hook.")
+    parser.add_argument("--worker", action="store_true", help="Run detached rename worker.")
+    parser.add_argument("--rex-block", default="", help="REX_BLOCK ID for worker mode.")
+    parser.add_argument("--cwd", default="", help="Session CWD for worker mode.")
+    parser.add_argument("--prompt", default="", help="User prompt text for worker mode.")
+    args = parser.parse_args()
+
+    if args.worker:
+        return run_worker(args.rex_block, args.prompt, args.cwd)
+    if args.hook:
+        return handle_hook(args.hook)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
